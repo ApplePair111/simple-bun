@@ -303,6 +303,17 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
+    /// True if `check_node_deferred(file, e)` has run in this task or, for another file's node, in one that is seen.
+    fn is_node_deferred(&self, file: FileId, e: ExprId) -> bool {
+        match self.task.file == Some(file) {
+            true => self.has_deferred_failed_call && self.is_deferred_node.contains(&e),
+            false => {
+                (self.p.deferred_nodes.get(&self.task, &(file, e))).is_some()
+                    || self.nodes_deferred_in_earlier_files.contains(&(file, e))
+            }
+        }
+    }
+
     /// True if the function `e` is an argument of a call that fails. `inferTypeArguments` calls `checkNodeDeferred` for it
     /// under `CheckModeSkipContextSensitive`, before `getCandidateForOverloadFailure` does for the call, whose deferred
     /// check is the one that assigns types to the function's parameters.
@@ -320,7 +331,7 @@ impl<'s> Checker<'_, 's> {
             && (self.p.call_diagnostics.get_ref(&self.task, &(file, call)))
                 .is_some_and(|reported| !reported.iter().any(|it| is_of_arity(it.code)))
             && self.is_context_sensitive(file, e)
-            && self.context_checked_under_taint(file, func).is_none()
+            && self.kept_context_check(file, func).is_none()
             && (self.p.context_checked.get(&self.task, &(file, func))).is_none()
     }
 
@@ -2218,14 +2229,26 @@ impl<'s> Checker<'_, 's> {
                 if self.is_checking_in_flow_loop && !self.is_in_flow_loop() {
                     self.resolved_signature(file, e);
                 }
+                let is_checking_in_flow_loop = self.is_checking_in_flow_loop;
+                if is_checking_in_flow_loop {
+                    self.calls_with_arguments_in_flow_loop_check.push((file, e));
+                }
                 // `getCandidateForOverloadFailure` begins with `checkNodeDeferred(node)`.
                 if (self.p.call_diagnostics)
                     .get_ref(&self.task, &(file, e))
                     .is_some()
-                    || self.is_checking_in_flow_loop
-                        && (self.checked_in_flow_loop).contains_key(&Query::ExprInFlowLoop(file, e))
                 {
                     self.check_node_deferred(file, e);
+                } else if self.is_node_deferred(file, e) {
+                    // `resolveCall` has checked these, unless it failed in this check: `keep_call_errors_in_flow_loop`.
+                    let is_failed_in_this_check = self.is_checking_in_flow_loop
+                        && (self.checked_in_flow_loop)
+                            .contains_key(&Query::ExprInFlowLoop(file, e));
+                    for x in hir.ids(hir[c].args) {
+                        if !is_failed_in_this_check && !self.is_context_sensitive(file, x) {
+                            self.check_operand_of_call(file, x, is_resolved_before);
+                        }
+                    }
                 } else if ty == TypeId::SILENT_NEVER && self.is_silent_never_signature(file, e)
                     || self.is_super_call_without_candidates(file, e, callee)
                 {
@@ -2239,6 +2262,9 @@ impl<'s> Checker<'_, 's> {
                     if orders_clones {
                         self.note_signatures_resolved_by_arguments(file, e);
                     }
+                }
+                if is_checking_in_flow_loop {
+                    self.calls_with_arguments_in_flow_loop_check.pop();
                 }
                 self.serialization_level = serialization_level;
                 if matches!(hir[e].kind, ExprKind::TaggedTemplate(_)) {
